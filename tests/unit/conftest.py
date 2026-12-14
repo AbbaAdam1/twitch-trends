@@ -43,17 +43,28 @@ class FakeTwitch:
     """Stands in for the network: serves queued responses and records each request."""
 
     def __init__(self) -> None:
-        self.token_responses: list[tuple[int, bytes]] = []
-        self.api_responses: list[tuple[int, bytes]] = []
+        # A queued exception is raised instead of returned, to simulate a network failure.
+        self.token_responses: list[tuple[int, bytes] | Exception] = []
+        self.api_responses: list[tuple[int, bytes] | Exception] = []
         self.requests: list = []
+        self.sleeps: list[float] = []  # waits the client asked for, recorded instead of slept
 
     def __call__(self, request) -> tuple[int, bytes]:
         self.requests.append(request)
         if "oauth2/token" in request.full_url:
             if self.token_responses:
-                return self.token_responses.pop(0)
+                return self._serve(self.token_responses.pop(0))
             return 200, json.dumps({"access_token": f"token-{self.token_count}"}).encode()
-        return self.api_responses.pop(0)
+        return self._serve(self.api_responses.pop(0))
+
+    @staticmethod
+    def _serve(response: tuple[int, bytes] | Exception) -> tuple[int, bytes]:
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
 
     @property
     def token_count(self) -> int:

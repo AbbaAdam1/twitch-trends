@@ -76,10 +76,12 @@ class PipelineStack(Stack):
         )
 
         # Without an explicit log group, Lambda's logs are kept forever and slowly cost money.
+        # A month, not two weeks: an alarm email can sit unread for a while, and the logs that
+        # explain it need to still be there when someone looks.
         log_group = logs.LogGroup(
             self,
             "CollectorLogs",
-            retention=logs.RetentionDays.TWO_WEEKS,
+            retention=logs.RetentionDays.ONE_MONTH,
             removal_policy=RemovalPolicy.DESTROY,
         )
 
@@ -166,7 +168,7 @@ class PipelineStack(Stack):
             log_group=logs.LogGroup(
                 self,
                 "ReleaseSyncLogs",
-                retention=logs.RetentionDays.TWO_WEEKS,
+                retention=logs.RetentionDays.ONE_MONTH,
                 removal_policy=RemovalPolicy.DESTROY,
             ),
             # Unlike the collector, this runs once a day, so retrying a failure is worth it.
@@ -210,7 +212,7 @@ class PipelineStack(Stack):
             log_group=logs.LogGroup(
                 self,
                 "CompactorLogs",
-                retention=logs.RetentionDays.TWO_WEEKS,
+                retention=logs.RetentionDays.ONE_MONTH,
                 removal_policy=RemovalPolicy.DESTROY,
             ),
             # Re-running a day replaces its files, so retrying a failure is safe.

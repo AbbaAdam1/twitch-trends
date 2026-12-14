@@ -6,11 +6,15 @@ dependencies."""
 # through pages of results.
 
 import json
+import logging
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 TOKEN_URL = "https://id.twitch.tv/oauth2/token"  # where we exchange credentials for a token
 STREAMS_URL = "https://api.twitch.tv/helix/streams"  # lists live streams, most viewers first
@@ -19,6 +23,13 @@ IGDB_URL = "https://api.igdb.com/v4"
 MAX_PAGE_SIZE = 100  # Twitch returns at most 100 streams per request
 MAX_IDS_PER_REQUEST = 100  # Twitch accepts at most 100 game IDs in one request
 TIMEOUT_SECONDS = 10  # give up on a request after this long, rather than hanging forever
+# Seconds to wait before each retry of a temporary failure. Twitch sometimes returns a 503 that
+# is gone a moment later, and a run with the watchlist sends dozens of requests, so without
+# retries one brief hiccup was enough to lose the whole snapshot. Doubling the wait gives a
+# struggling server room to recover, and three retries add at most 7 seconds per request.
+RETRY_DELAYS_SECONDS = (1, 2, 4)
+# Network problems that are usually temporary: no connection, a reset, or a timeout.
+TRANSIENT_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError)
 
 # A "transport" is any function that takes a request and returns (status code, body).
 # Making it swappable is what lets the tests pass in a fake, so they never touch the internet.
@@ -37,6 +48,12 @@ class TwitchAPIError(Exception):
         self.status = status  # kept so callers and tests can check the exact code, e.g. 401
 
 
+def _is_transient(status: int) -> bool:
+    """429 means "slow down" and 5xx means a problem on Twitch's side. Both are worth retrying.
+    Other codes, like 400 for a bad request, would fail the same way every time."""
+    return status == 429 or status >= 500
+
+
 def _urllib_transport(request: urllib.request.Request) -> tuple[int, bytes]:
     """The real transport: sends the request over the internet."""
     try:
@@ -52,12 +69,40 @@ class TwitchClient:
     """Authenticates with an app access token and pages through Helix endpoints."""
 
     def __init__(
-        self, client_id: str, client_secret: str, transport: Transport = _urllib_transport
+        self,
+        client_id: str,
+        client_secret: str,
+        transport: Transport = _urllib_transport,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._client_id = client_id
         self._client_secret = client_secret
         self._transport = transport  # the real one by default, a fake one in tests
+        self._sleep = sleep  # swappable for the same reason, so tests don't actually wait
         self._token: str | None = None  # no token until the first request needs one
+
+    def _send(self, request: urllib.request.Request) -> tuple[int, bytes]:
+        """Send a request, retrying temporary failures. Returns the last (status, body).
+
+        If every attempt fails, the caller still gets the failing status, or the network error
+        is raised, so the run fails as before. Retries only make it less likely.
+        """
+        for delay in (*RETRY_DELAYS_SECONDS, None):  # None marks the last attempt
+            try:
+                status, payload = self._transport(request)
+            except TRANSIENT_ERRORS as error:
+                if delay is None:
+                    raise
+                reason = repr(error)
+            else:
+                if not _is_transient(status) or delay is None:
+                    return status, payload
+                reason = f"status {status}"
+            # A warning, not an error: the run may still succeed. Counting these in the logs
+            # shows how often Twitch is flaky, and whether the retries are enough.
+            logger.warning("Twitch request failed (%s); retrying in %ss", reason, delay)
+            self._sleep(delay)
+        raise AssertionError("unreachable")
 
     def _fetch_token(self) -> str:
         """Exchange the client ID and secret for an access token.
@@ -73,7 +118,7 @@ class TwitchClient:
             }
         ).encode()
         request = urllib.request.Request(TOKEN_URL, data=body, method="POST")
-        status, payload = self._transport(request)
+        status, payload = self._send(request)
         if status != 200:
             # Only Twitch's reply goes in the error, never our request, so the secret
             # can't leak into logs. [:200] keeps a long reply from flooding them.
@@ -93,14 +138,15 @@ class TwitchClient:
                 headers={"Authorization": f"Bearer {self._token}", "Client-Id": self._client_id},
                 method="POST" if body is not None else "GET",
             )
-            status, payload = self._transport(request)
+            status, payload = self._send(request)
             if status == 401 and attempt == 0:
                 # 401 means "not authorized". Clear the token so the next loop gets a new one.
                 self._token = None
                 continue
             if status != 200:
-                # Any other failure, or a second 401. The run fails here on purpose: a failed
-                # run is better than saving incomplete data that looks complete.
+                # Any other failure, a second 401, or a temporary error that outlasted the
+                # retries. The run fails here on purpose: a failed run is better than saving
+                # incomplete data that looks complete.
                 raise TwitchAPIError(status, payload[:200].decode(errors="replace"))
             return json.loads(payload)
         # The loop always returns or raises. This line just makes that explicit.
