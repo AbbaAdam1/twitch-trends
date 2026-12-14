@@ -5,7 +5,7 @@ from twitch_trends.common.twitch_client import TwitchAPIError, TwitchClient
 
 
 def make_client(fake) -> TwitchClient:
-    return TwitchClient("the-client-id", "the-secret", transport=fake)
+    return TwitchClient("the-client-id", "the-secret", transport=fake, sleep=fake.sleep)
 
 
 def test_sends_token_and_client_id_and_reuses_token(fake_twitch):
@@ -83,14 +83,67 @@ def test_gives_up_after_second_401(fake_twitch):
     assert error.value.status == 401
 
 
-def test_server_error_raises_without_retry(fake_twitch):
-    fake_twitch.api_responses.append((503, b"unavailable"))
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_retries_a_temporary_error_then_succeeds(fake_twitch, status):
+    fake_twitch.api_responses.append((status, b"try again"))
+    fake_twitch.queue_page([500])
+
+    pages = list(make_client(fake_twitch).iter_stream_pages())
+
+    assert len(pages) == 1
+    assert len(fake_twitch.api_requests) == 2
+    assert fake_twitch.sleeps == [1]
+
+
+def test_retries_a_network_error_then_succeeds(fake_twitch):
+    fake_twitch.api_responses.append(TimeoutError("timed out"))
+    fake_twitch.queue_page([500])
+
+    pages = list(make_client(fake_twitch).iter_stream_pages())
+
+    assert len(pages) == 1
+    assert fake_twitch.sleeps == [1]
+
+
+def test_gives_up_when_the_error_outlasts_the_retries(fake_twitch):
+    fake_twitch.api_responses.extend([(503, b"unavailable")] * 4)
 
     with pytest.raises(TwitchAPIError) as error:
         list(make_client(fake_twitch).iter_stream_pages())
 
     assert error.value.status == 503
+    assert len(fake_twitch.api_requests) == 4
+    assert fake_twitch.sleeps == [1, 2, 4]  # each wait twice as long as the last
+
+
+def test_a_network_error_that_outlasts_the_retries_is_raised(fake_twitch):
+    fake_twitch.api_responses.extend([ConnectionResetError("reset")] * 4)
+
+    with pytest.raises(ConnectionResetError):
+        list(make_client(fake_twitch).iter_stream_pages())
+
+    assert len(fake_twitch.api_requests) == 4
+
+
+def test_a_bad_request_is_not_retried(fake_twitch):
+    fake_twitch.api_responses.append((400, b"bad request"))
+
+    with pytest.raises(TwitchAPIError) as error:
+        list(make_client(fake_twitch).iter_stream_pages())
+
+    assert error.value.status == 400
     assert len(fake_twitch.api_requests) == 1
+    assert fake_twitch.sleeps == []
+
+
+def test_token_request_is_retried_too(fake_twitch):
+    fake_twitch.token_responses.append((503, b"unavailable"))
+    fake_twitch.queue_page([500])
+
+    pages = list(make_client(fake_twitch).iter_stream_pages())
+
+    assert len(pages) == 1
+    assert fake_twitch.token_count == 2
 
 
 def test_failed_token_request_does_not_expose_secret(fake_twitch):

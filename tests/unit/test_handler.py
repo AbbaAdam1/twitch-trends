@@ -27,7 +27,7 @@ class FakeCloudWatch:
 
 
 def run_with(fake_twitch, s3, cloudwatch) -> dict:
-    client = TwitchClient("id", "secret", transport=fake_twitch)
+    client = TwitchClient("id", "secret", transport=fake_twitch, sleep=fake_twitch.sleep)
     return run(client, s3, cloudwatch, "the-bucket", NOW)
 
 
@@ -90,8 +90,9 @@ def test_empty_response_fails_and_saves_nothing(fake_twitch):
     assert cloudwatch.metrics == []
 
 
-def test_twitch_failure_saves_nothing_and_publishes_no_metric(fake_twitch):
-    fake_twitch.api_responses.append((503, b"unavailable"))
+def test_twitch_outage_saves_nothing_and_publishes_no_metric(fake_twitch):
+    # Unavailable on the first try and every retry.
+    fake_twitch.api_responses.extend([(503, b"unavailable")] * 4)
     s3, cloudwatch = FakeS3(), FakeCloudWatch()
 
     with pytest.raises(TwitchAPIError):

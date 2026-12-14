@@ -36,7 +36,7 @@ def test_bucket_is_private_encrypted_and_survives_destroy(template):
 
 
 def test_logs_expire_so_they_cannot_grow_forever(template):
-    template.has_resource_properties("AWS::Logs::LogGroup", {"RetentionInDays": 14})
+    template.has_resource_properties("AWS::Logs::LogGroup", {"RetentionInDays": 30})
 
 
 def test_collector_runs_every_10_minutes(template):
